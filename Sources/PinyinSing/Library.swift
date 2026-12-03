@@ -80,6 +80,18 @@ final class LyricsLibrary: ObservableObject {
         saveAlbums()
     }
 
+    /// Moves an album to where `target` is (dragged in the sidebar). Liked Songs stays first.
+    func moveAlbum(_ id: UUID, to target: UUID) {
+        guard id != target, id != Self.likedID, target != Self.likedID,
+              let from = albums.firstIndex(where: { $0.id == id }),
+              let to = albums.firstIndex(where: { $0.id == target }) else { return }
+        let a = albums.remove(at: from)
+        albums.insert(a, at: to)
+    }
+
+    /// Saves the album order once a drag ends.
+    func saveAlbumOrder() { saveAlbums() }
+
     func deleteAlbum(_ id: UUID) {
         guard id != Self.likedID else { return }
         albums.removeAll { $0.id == id }

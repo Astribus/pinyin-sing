@@ -23,49 +23,40 @@ extension LyricsService {
         let yrc: Block?
     }
 
-    static func netease(title: String, artist: String, duration: Double) async throws -> SavedSong? {
-        // Search "title + first artist (no brackets)", then the title alone, and score all results together.
+    /// Search "title + first artist (no brackets)" and the title alone, results together.
+    static func neteaseSearch(title: String, artist: String) async -> [NESearch.Song] {
         let parts = artistParts(artist)
         let shortArtist = parts.first { !$0.contains("(") } ?? parts.first ?? ""
         var songs: [NESearch.Song] = []
-        for q in Set(["\(title) \(shortArtist)", title]).sorted(by: { $0.count > $1.count }) {
+        for q in Set([shortArtist.isEmpty ? title : "\(title) \(shortArtist)", title]).sorted(by: { $0.count > $1.count }) {
             var c = URLComponents(string: "https://music.163.com/api/search/get")!
             c.queryItems = [.init(name: "s", value: q), .init(name: "type", value: "1"), .init(name: "limit", value: "15")]
             if let r: NESearch = try? await get(c.url!, referer: "https://music.163.com") {
                 for s in r.result?.songs ?? [] where !songs.contains(where: { $0.id == s.id }) { songs.append(s) }
             }
         }
-        guard !songs.isEmpty else { return nil }
+        return songs
+    }
 
-        let best = songs.max { score($0, title, artist, duration) < score($1, title, artist, duration) }!
-        guard score(best, title, artist, duration) > 1 else { return nil }
-        // Same title by a different singer is usually a cover with different timing.
-        // Only accept it if the length matches almost exactly.
-        let artistMatches = artist.isEmpty || sameArtist(artist, best.artists.map(\.name))
-        if !artistMatches {
-            guard duration > 0, let d = best.duration, abs(d / 1000 - duration) < 2,
-                  best.name.lowercased() == title.lowercased() else { return nil }
-        }
-
+    /// One song's lyrics: word timing (YRC) when NetEase has it, else line timing.
+    static func neteaseLyrics(id: Int) async -> [LyricLine]? {
         var lc = URLComponents(string: "https://music.163.com/api/song/lyric")!
-        lc.queryItems = [.init(name: "id", value: String(best.id)), .init(name: "lv", value: "1"),
+        lc.queryItems = [.init(name: "id", value: String(id)), .init(name: "lv", value: "1"),
                          .init(name: "yv", value: "1"), .init(name: "tv", value: "-1")]
-        let lyr: NELyric = try await get(lc.url!, referer: "https://music.163.com")
-
-        if let y = lyr.yrc?.lyric, case let lines = LyricsParser.yrc(y), !lines.isEmpty {
-            var s = SavedSong(id: "", title: best.name, artist: best.artists.first?.name ?? artist,
-                              duration: (best.duration ?? 0) / 1000, source: "NetEase", timing: .word, lines: lines)
-            s.neteaseID = best.id
-            return s
-        }
-        if let l = lyr.lrc?.lyric, case let lines = LyricsParser.lrc(l), lines.count > 2 {
-            var s = SavedSong(id: "", title: best.name, artist: best.artists.first?.name ?? artist,
-                              duration: (best.duration ?? 0) / 1000, source: "NetEase",
-                              timing: lines.contains { $0.words != nil } ? .word : .line, lines: lines)
-            s.neteaseID = best.id
-            return s
-        }
+        guard let lyr: NELyric = try? await get(lc.url!, referer: "https://music.163.com") else { return nil }
+        if let y = lyr.yrc?.lyric, case let lines = LyricsParser.yrc(y), !lines.isEmpty { return lines }
+        if let l = lyr.lrc?.lyric, case let lines = LyricsParser.lrc(l), lines.count > 2 { return lines }
         return nil
+    }
+
+    struct NEDetail: Decodable { let songs: [NESearch.Song]? }
+
+    /// Title, artists and length of one NetEase song (for links).
+    static func neteaseSong(id: Int) async -> NESearch.Song? {
+        var c = URLComponents(string: "https://music.163.com/api/song/detail/")!
+        c.queryItems = [.init(name: "ids", value: "[\(id)]")]
+        let d: NEDetail? = try? await get(c.url!, referer: "https://music.163.com")
+        return d?.songs?.first
     }
 
     /// NetEase's id for a song (used to open it in the NetEase app).

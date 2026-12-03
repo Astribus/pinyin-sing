@@ -121,12 +121,35 @@ struct LivingBackdrop: NSViewRepresentable {
 
 /// Our own sidebar: frosted glass, rounded rows, and a selection pill in the theme color that
 /// slides to whatever you click.
+/// Drag an album row onto another to move it there; the rows move as you drag.
+struct AlbumDrop: DropDelegate {
+    let target: UUID
+    let library: LyricsLibrary
+    @Binding var dragging: UUID?
+
+    func dropEntered(info: DropInfo) {
+        guard let d = dragging, d != target else { return }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { library.moveAlbum(d, to: target) }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        library.saveAlbumOrder()
+        dragging = nil
+        return true
+    }
+
+    func dropExited(info: DropInfo) {}
+}
+
 struct Sidebar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var library: LyricsLibrary
     @ObservedObject var settings: AppSettings
     @ObservedObject var ui: LibraryUI
     @Namespace private var pill
+    @Local private var draggingAlbum: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -157,8 +180,16 @@ struct Sidebar: View {
 
                     header("Albums")
                     ForEach(library.albums) { a in
-                        row(.album(a.id), a.name, a.id == LyricsLibrary.likedID ? "heart.fill" : "square.stack.fill",
-                            count: a.songIDs.count)
+                        let liked = a.id == LyricsLibrary.likedID
+                        let r = row(.album(a.id), a.name, liked ? "heart.fill" : "square.stack.fill", count: a.songIDs.count)
+                            .opacity(draggingAlbum == a.id ? 0.35 : 1)
+                            .onDrop(of: [.text], delegate: AlbumDrop(target: a.id, library: library, dragging: $draggingAlbum))
+                        if liked { r } else {
+                            r.onDrag {
+                                draggingAlbum = a.id
+                                return NSItemProvider(object: a.id.uuidString as NSString)
+                            }
+                        }
                     }
                     Button { ui.namingAlbum = .init(songID: nil) } label: {
                         Label("New Album", systemImage: "plus")

@@ -11,6 +11,9 @@ Usage: python align.py <recording.wav> <job.json> <result.json>
 job.json:    {"offset": song seconds at recording start,
               "lines": [{"index": 3, "start": 12.3, "end": 15.0, "units": ["wo", "men", ...]}]}
 result.json: {"lines": [{"index": 3, "score": 0.82, "times": [[12.41, 12.70], ...]}]}
+
+With "full": true the lines have no times (pasted lyrics): the whole recording is aligned to
+all the lines in order, so it must cover the whole song.
 """
 
 import json
@@ -60,6 +63,12 @@ def main():
     tokenizer = BUNDLE.get_tokenizer()
     aligner = BUNDLE.get_aligner()
 
+    if job.get("full"):
+        results = align_full(job, waveform, model, tokenizer, aligner, sr, offset, device)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"lines": results}, f)
+        return
+
     results = []
     for line in job["lines"]:
         units = [clean_unit(u) for u in line["units"]]
@@ -68,8 +77,9 @@ def main():
             continue
         # Window: a little before the listed start (lyric files are often late) to the
         # next line's start, in recording time.
-        a = max(0.0, float(line["start"]) - offset - 1.5)
-        b = min(total, float(line["end"]) - offset + 0.5)
+        pad = float(job.get("pad", 1.5))
+        a = max(0.0, float(line["start"]) - offset - pad)
+        b = min(total, float(line["end"]) - offset + max(0.5, pad - 1.0))
         if b - a < 0.5:
             continue
         clip = waveform[:, int(a * sr):int(b * sr)].to(device)
@@ -96,6 +106,45 @@ def main():
 
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"lines": results}, f)
+
+
+def align_full(job, waveform, model, tokenizer, aligner, sr, offset, device):
+    """Aligns every line at once over the whole recording (emissions made 30 s at a time)."""
+    chunk = 30 * sr
+    parts = []
+    with torch.inference_mode():
+        for a in range(0, waveform.shape[1], chunk):
+            clip = waveform[:, a:a + chunk]
+            if clip.shape[1] < sr // 2:
+                break
+            em, _ = model(clip.to(device))
+            parts.append(em.cpu()[0])
+    emission = torch.cat(parts, 0)
+    frames = waveform.shape[1] / emission.shape[0] / sr
+
+    words, owner = [], []          # every unit in order, and (line, unit index) it belongs to
+    for line in job["lines"]:
+        for k, u in enumerate(line["units"]):
+            u = clean_unit(u)
+            if u:
+                words.append(u)
+                owner.append((line["index"], k, len(line["units"])))
+    if not words:
+        return []
+    spans = aligner(emission, tokenizer(words))
+    by_line = {}
+    for (idx, k, n), word in zip(owner, spans):
+        entry = by_line.setdefault(idx, {"index": idx, "times": [None] * n, "scores": []})
+        start = word[0].start * frames + offset
+        end = word[-1].end * frames + offset
+        entry["times"][k] = [round(start, 3), round(end, 3)]
+        entry["scores"].extend(float(s.score) for s in word)
+    out = []
+    for e in by_line.values():
+        sc = e.pop("scores")
+        e["score"] = round(sum(sc) / len(sc), 3) if sc else 0.0
+        out.append(e)
+    return out
 
 
 LETTERS = set("abcdefghijklmnopqrstuvwxyz'")

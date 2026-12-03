@@ -873,6 +873,7 @@ struct NowPlayingPage: View {
     @ObservedObject var listener: Listener
     @ObservedObject var ui: LibraryUI
     @Local private var pasting = false
+    @Local private var fixing: SavedSong?
 
     var body: some View {
         // The page is pinned to the window's size: the header and cards take what they need,
@@ -885,6 +886,18 @@ struct NowPlayingPage: View {
                 }
                 if let err = nowPlaying.adapterError {
                     Text(err).foregroundStyle(.red)
+                }
+                if model.browserAccessDenied {
+                    HStack(spacing: 12) {
+                        Image(systemName: "lock.trianglebadge.exclamationmark").font(.title2).foregroundStyle(settings.highlight)
+                        Text("macOS isn't letting 拼音 Sing see your browser tabs, so it can't tell Spotify from YouTube. In Automation, turn on your browser under 拼音 Sing.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Open Settings") { model.fixBrowserAccess() }.buttonStyle(GlassButton())
+                    }
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 if model.status == .notFound {
                     NoLyricsCard(model: model, settings: settings).fixedSize(horizontal: false, vertical: true)
@@ -906,8 +919,10 @@ struct NowPlayingPage: View {
             .clipped()
         }
         .sheet(isPresented: $pasting) {
-            PasteSheet(model: model, title: nowPlaying.track?.title ?? "", artist: nowPlaying.track?.artist ?? "")
+            PasteSheet(model: model, title: nowPlaying.track.map { TitleCleaner.title($0.title) } ?? "",
+                       artist: nowPlaying.track.map { TitleCleaner.artist($0.artist) } ?? "")
         }
+        .sheet(item: $fixing) { s in WrongLyricsSheet(model: model, song: s) }
     }
 
     private var header: some View {
@@ -949,8 +964,12 @@ struct NowPlayingPage: View {
                     Label(model.islandShown ? "Hide island" : "Show island", systemImage: "pip")
                 }
                 if nowPlaying.track != nil {
-                    Button { model.retrySearch() } label: { Label("Search again", systemImage: "arrow.clockwise") }
-                    Button { pasting = true } label: { Label("Paste lyrics", systemImage: "doc.on.clipboard") }
+                    if let s = model.song {
+                        Button { fixing = s } label: { Label("Wrong lyrics?", systemImage: "exclamationmark.bubble") }
+                    } else {
+                        Button { model.retrySearch() } label: { Label("Search again", systemImage: "arrow.clockwise") }
+                    }
+                    Button { pasting = true } label: { Label("Add lyrics", systemImage: "link.badge.plus") }
                     if model.listenStart == nil {
                         Button { model.startListening() } label: { Label("Listen", systemImage: "waveform") }
                             .help(model.song == nil ? "Write down the lyrics by listening (beta)"
@@ -1027,10 +1046,10 @@ struct NoLyricsCard: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "link.circle.fill").font(.title2).foregroundStyle(settings.highlight)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Playing it in 汽水音乐? Click Share → Copy Link on the song. The lyrics come in by themselves, timed for every character.")
+                    Text("Paste a link to the song (NetEase, QQ Music, 汽水音乐, Spotify, YouTube) or to any page with its lyrics. In 汽水音乐, Share → Copy Link brings them in by itself.")
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        TextField("…or paste a 汽水音乐 link here", text: $link)
+                        TextField("https://…", text: $link)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit(go)
                         Button("Get lyrics", action: go)
@@ -1053,7 +1072,16 @@ struct NoLyricsCard: View {
 
     private func go() {
         let l = link
-        Task { await model.importQishui(l); link = "" }
+        let t = model.nowPlaying.track
+        Task {
+            if Qishui.looksLikeLink(l) { await model.importQishui(l) }
+            else {
+                model.qishuiMessage = "Getting lyrics…"
+                model.qishuiMessage = await model.importLink(l, title: t.map { TitleCleaner.title($0.title) } ?? "",
+                                                             artist: t.map { TitleCleaner.artist($0.artist) } ?? "")
+            }
+            link = ""
+        }
     }
 }
 
@@ -1132,36 +1160,177 @@ struct PasteSheet: View {
     @Local var title: String
     @Local var artist: String
     @Local private var text = ""
+    @Local private var link = ""
+    @Local private var busy = false
+    @Local private var message: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Paste lyrics").font(.title2.weight(.semibold))
-            Text("Paste LRC lyrics (lines that start with times like [00:12.34]) to get karaoke highlighting. Plain lyrics work too, but they won't highlight.")
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Add lyrics").font(.title2.weight(.semibold))
             HStack(spacing: 12) {
                 TextField("Song title", text: $title)
                 TextField("Artist", text: $artist)
             }
             .textFieldStyle(.roundedBorder)
+
+            Text("From a link").font(.headline).padding(.top, 4)
+            Text("A song page (NetEase, QQ Music, 汽水音乐, Spotify, YouTube) or any page with the lyrics on it.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("https://…", text: $link)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(getLink)
+                Button("Get lyrics", action: getLink)
+                    .disabled(busy || link.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            Text("Or paste them").font(.headline).padding(.top, 4)
+            Text("Any lyrics work. Plain text gets its timing from a timed copy online, or from the singing the first time the song plays through.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $text)
                 .font(.system(size: 14, design: .monospaced))
-                .frame(minHeight: 260)
+                .frame(minHeight: 220)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-            HStack {
+            HStack(spacing: 10) {
+                if busy { ProgressView().controlSize(.small); Text("Finding the timing…").foregroundStyle(.secondary) }
+                else if let message { Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button(message == nil ? "Cancel" : "Done") { dismiss() }
                 Button("Save") {
-                    model.savePasted(text, title: title, artist: artist)
-                    dismiss()
+                    let t = text
+                    run { await model.savePasted(t, title: title, artist: artist) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.isEmpty)
+                .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.isEmpty)
             }
         }
         .padding(24)
-        .frame(width: 560)
+        .frame(width: 600)
+    }
+
+    private func getLink() {
+        let l = link
+        run { await model.importLink(l, title: title, artist: artist) }
+    }
+
+    private func run(_ job: @escaping () async -> String) {
+        busy = true
+        message = nil
+        Task {
+            let m = await job()
+            busy = false
+            message = m
+            if m.hasPrefix("Saved. It follows") {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                dismiss()
+            }
+        }
+    }
+}
+
+/// "Wrong lyrics?": every song the lyrics sites have under this name, to pick the right one.
+struct WrongLyricsSheet: View {
+    @ObservedObject var model: AppModel
+    var song: SavedSong
+    @Local private var title = ""
+    @Local private var artist = ""
+    @Local private var results: [LyricsService.Candidate] = []
+    @Local private var searching = false
+    @Local private var picking: String?
+    @Local private var failed: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Pick the right lyrics").font(.title2.weight(.semibold))
+            Text("Showing now: \(song.lines.prefix(2).map(\.text).joined(separator: " / "))")
+                .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            HStack {
+                TextField("Song title", text: $title)
+                TextField("Artist", text: $artist)
+                Button("Search", action: search).disabled(searching || title.isEmpty)
+            }
+            .textFieldStyle(.roundedBorder)
+            .onSubmit(search)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if searching { ProgressView().frame(maxWidth: .infinity).padding() }
+                    else if results.isEmpty { Text("Nothing found. Try a shorter title or no artist.").foregroundStyle(.secondary).padding() }
+                    ForEach(results) { c in
+                        Button { pick(c) } label: { row(c) }
+                            .buttonStyle(.plain)
+                            .disabled(picking != nil)
+                    }
+                }
+            }
+            .frame(height: 340)
+            if let failed { Text(failed).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+            }
+        }
+        .padding(24)
+        .frame(width: 600)
+        .onAppear {
+            title = song.title
+            artist = song.artist
+            search()
+        }
+    }
+
+    private func row(_ c: LyricsService.Candidate) -> some View {
+        let ok = LyricsService.accept(c, title: song.title, artist: song.artist, duration: song.duration ?? 0)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(c.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Text(c.artist).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            if let d = c.duration, d > 0 {
+                let diff = (song.duration ?? 0) > 0 ? d - song.duration! : 0
+                Text(String(format: "%d:%02d", Int(d) / 60, Int(d) % 60) + (abs(diff) >= 3 ? String(format: " (%+.0fs)", diff) : ""))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(abs(diff) >= 10 ? Color.orange : Color.secondary)
+            }
+            Text(c.wordTiming ? "word timing" : "line timing").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(c.source).font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(.quaternary))
+            if picking == c.id { ProgressView().controlSize(.small) }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10).fill(ok ? Color.accentColor.opacity(0.10) : Color.clear))
+        .contentShape(Rectangle())
+    }
+
+    private func search() {
+        let t = title, a = artist, d = song.duration ?? 0
+        searching = true
+        Task {
+            let all = await LyricsService.candidates(title: t, artist: a, duration: d)
+            // Same title first, then by length.
+            results = all.sorted { x, y in
+                let ax = LyricsService.accept(x, title: song.title, artist: song.artist, duration: d)
+                let ay = LyricsService.accept(y, title: song.title, artist: song.artist, duration: d)
+                if ax != ay { return ax }
+                return abs((x.duration ?? 0) - d) < abs((y.duration ?? 0) - d)
+            }
+            searching = false
+        }
+    }
+
+    private func pick(_ c: LyricsService.Candidate) {
+        picking = c.id
+        failed = nil
+        Task {
+            let ok = await model.choose(c, for: song)
+            picking = nil
+            if ok { dismiss() } else { failed = "That one has no timed lyrics. Try another." }
+        }
     }
 }
 
@@ -1176,8 +1345,16 @@ struct SongDetail: View {
     var back: () -> Void
     @Local private var editing: UUID?
     @Local private var draft = ""
+    @Local private var fixing: SavedSong?
 
     var body: some View {
+        content
+            .sheet(item: $fixing, onDismiss: { song = library.song(forKey: song.id) ?? song }) { s in
+                WrongLyricsSheet(model: model, song: s)
+            }
+    }
+
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Button(action: back) { Label("Saved Songs", systemImage: "chevron.left") }
@@ -1208,6 +1385,8 @@ struct SongDetail: View {
                                     .overlay(Capsule().strokeBorder(.white.opacity(0.12)))
                                     .contentShape(Capsule())
                             }
+                            Button { fixing = song } label: { Label("Wrong lyrics?", systemImage: "exclamationmark.bubble") }
+                                .buttonStyle(GlassButton())
                             MenuAnchorButton(ui: ui, kind: .songActions(song, inAlbum: nil)) {
                                 Image(systemName: "ellipsis").font(.system(size: 13, weight: .bold))
                                     .frame(width: 20, height: 16)
@@ -1646,9 +1825,15 @@ struct SettingsView: View {
                             }
                         }
                         RowDivider()
+                        SettingRow("Check saved lyrics", detail: model.checkMessage
+                                   ?? "Looks up every saved song again: replaces lyrics that belong to another song, and adds word-by-word timing where it now exists.") {
+                            if model.checking { ProgressView().controlSize(.small) }
+                            else { Button("Check") { model.checkLibrary() } }
+                        }
+                        RowDivider()
                         SettingRow("Sync words to the singing",
                                    detail: WordSync.isInstalled
-                                       ? "Records line-timed songs once (only the music app's sound), finds when every character is sung, then deletes the recording."
+                                       ? "Records a song once (only the music app's sound) to time every character, fix lyrics that run early or late, and time lyrics you pasted. The recording is deleted after."
                                        : "Needs the sync tools. See the README.") {
                             Toggle("", isOn: $settings.syncWords).labelsHidden().toggleStyle(.switch)
                                 .disabled(!WordSync.isInstalled)

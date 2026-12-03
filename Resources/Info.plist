@@ -12,7 +12,7 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.4</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>To write down the lyrics of songs that have none, the app listens to the music app and turns the singing into text, on your Mac.</string>
-    <key>NSAppleEventsUsageDescription</key><string>To change the speed of YouTube videos playing in Chrome.</string>
+    <key>NSAppleEventsUsageDescription</key><string>To see whether a song in your browser is playing on Spotify or YouTube, and to change the speed of YouTube videos.</string>
     <key>NSAudioCaptureUsageDescription</key><string>To hear the song that is playing so it can write down or time its lyrics. Only the music app is captured, never your microphone.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>

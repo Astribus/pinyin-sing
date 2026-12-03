@@ -79,6 +79,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        // Developer check: PinyinSing --link "<url>"  /  --timepaste "title" "artist" <file>
+        if let i = args.firstIndex(of: "--link"), args.count > i + 1 {
+            Task { @MainActor in
+                do {
+                    switch try await LinkImport.fetch(args[i + 1]) {
+                    case .song(let s):
+                        print("song: \(s.title) — \(s.artist) [\(s.source) \(s.timing)] \(s.lines.count) lines")
+                        for l in s.lines.prefix(3) { print(String(format: "%7.2f  ", l.start) + l.text + " words=\(l.words?.count ?? 0)") }
+                    case .text(let lines, let title):
+                        print("text from \(title ?? "?"): \(lines.count) lines"); for l in lines.prefix(4) { print("  " + l.text) }
+                    }
+                } catch { print("failed: \(error.localizedDescription)") }
+                exit(0)
+            }
+            return
+        }
+        if let i = args.firstIndex(of: "--timepaste"), args.count > i + 3 {
+            Task { @MainActor in
+                let text = (try? String(contentsOfFile: args[i + 3], encoding: .utf8)) ?? ""
+                let (lines, _) = LyricsParser.pasted(text)
+                if let copy = await LyricsService.timedCopy(of: lines, title: args[i + 1], artist: args[i + 2], duration: 0),
+                   let (out, timing) = LyricsMatch.transferTiming(to: lines, from: copy.lines) {
+                    print("timed by \(copy.source) (\(copy.title) — \(copy.artist)): \(timing)")
+                    for l in out.prefix(5) { print(String(format: "%7.2f  ", l.start) + l.text + " words=\(l.words?.count ?? 0)") }
+                } else { print("no timed copy") }
+                exit(0)
+            }
+            return
+        }
+        // Developer check: PinyinSing --candidates "title" "artist" [seconds]
+        if let i = args.firstIndex(of: "--candidates"), args.count > i + 2 {
+            let title = args[i + 1], artist = args[i + 2], d = args.count > i + 3 ? Double(args[i + 3]) ?? 0 : 0
+            Task { @MainActor in
+                for c in await LyricsService.candidates(title: title, artist: artist, duration: d) {
+                    let ok = LyricsService.accept(c, title: title, artist: artist, duration: d)
+                    print("\(ok ? "✓" : " ") \(c.source.padding(toLength: 8, withPad: " ", startingAt: 0)) \(c.title) — \(c.artist) \(Int(c.duration ?? 0))s")
+                }
+                exit(0)
+            }
+            return
+        }
+        // Developer check: PinyinSing --recheck [--apply]  (checks every saved song's lyrics)
+        if args.contains("--recheck") {
+            let apply = args.contains("--apply")
+            Task { @MainActor in
+                for s in model.library.songs {
+                    let (v, fixed) = await LibraryCheck.check(s, library: model.library.songs)
+                    let old = s.lines.prefix(2).map(\.text).joined(separator: " / ")
+                    let new = fixed?.lines.prefix(2).map(\.text).joined(separator: " / ") ?? ""
+                    print("\(v.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) \(s.title) — \(s.artist) [\(s.source) \(s.timing)] \(old)\(fixed != nil ? "  →  [\(fixed!.source) \(fixed!.timing)] \(new)" : "")")
+                    if apply, let fixed { model.library.save(fixed) }
+                }
+                exit(0)
+            }
+            return
+        }
         if let i = args.firstIndex(of: "--test"), args.count > i + 2 {
             let track = Track(title: args[i + 1], artist: args[i + 2], album: "",
                               duration: args.count > i + 3 ? Double(args[i + 3]) ?? 0 : 0, bundleID: "test")

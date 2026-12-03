@@ -47,6 +47,13 @@ struct SavedSong: Codable, Identifiable, Hashable {
     /// Older single link (before songs could belong to several platforms). Moved into `links`.
     var playLink: String? = nil
     var neteaseID: Int? = nil
+    /// The title and artist the lyrics site gave (the song's own title is the player's).
+    /// Set once the lyrics' timing was measured against the singing (see `WordSync`) and the
+    /// offset corrected; how many tries that took.
+    var offsetChecked: Bool? = nil
+    var offsetTries: Int? = nil
+    var sourceTitle: String? = nil
+    var sourceArtist: String? = nil
     var playCount: Int? = nil
     var lastPlayed: Date? = nil
 

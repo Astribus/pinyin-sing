@@ -46,12 +46,23 @@ final class WordSync: ObservableObject {
     }
 
     /// Lines that still need word timing (no word times from the lyrics source or a past sync).
+    /// Pasted lyrics with no timing at all also qualify: they're timed from one whole play.
     nonisolated static func needsSync(_ s: SavedSong) -> Bool {
-        s.timing != .none && s.lines.contains { $0.words == nil && !$0.text.isEmpty }
+        s.lines.contains { $0.words == nil && !$0.text.isEmpty }
     }
 
+    /// Word-timed lyrics whose timing hasn't been measured against the singing yet. Another
+    /// release of the song (Spotify vs NetEase vs Kugou) can start a second or two apart.
+    nonisolated static func needsOffsetCheck(_ s: SavedSong) -> Bool {
+        s.timing == .word && s.offset == 0 && s.offsetChecked != true && (s.offsetTries ?? 0) < 3
+            && !s.source.hasPrefix("汽水音乐")
+    }
+
+    /// Untimed lyrics need the recording to cover the whole song (start to end).
+    nonisolated static func needsWholeSong(_ s: SavedSong) -> Bool { s.timing == .none }
+
     func startRecording(_ song: SavedSong, bundleID: String, at position: Double) {
-        guard current == nil, Self.isInstalled, Self.needsSync(song) else { return }
+        guard current == nil, Self.isInstalled, Self.needsSync(song) || Self.needsOffsetCheck(song) else { return }
         let url = Self.work.appendingPathComponent(UUID().uuidString + ".wav")
         let tap = AppAudioTap()
         let writer = SegmentWriter(url: url)
@@ -77,7 +88,14 @@ final class WordSync: ObservableObject {
         writer = nil
         current = nil
         seg.end = position
-        if keep, seg.end - seg.start >= 12 {
+        var long = seg.end - seg.start >= 12
+        if Self.needsWholeSong(seg.song) {
+            // From the start to (nearly) the end, or the words can't be placed.
+            let d = seg.song.duration ?? 0
+            long = seg.start < 5 && (d > 0 ? seg.end >= d - 20 : seg.end - seg.start > 90)
+            log("whole-song recording \(String(format: "%.0f-%.0f", seg.start, seg.end))s of \(Int(d))s: \(long ? "aligning" : "too short, play it from the start to the end")")
+        }
+        if keep, long {
             queue.append(seg)
             runNext()
         } else {
@@ -88,6 +106,8 @@ final class WordSync: ObservableObject {
     }
 
     var recordingSongID: String? { current?.song.id }
+    /// Song time the current recording started at.
+    var recordingStart: Double? { current?.start }
 
     private func runNext() {
         guard !running, !queue.isEmpty else { return }
@@ -99,7 +119,7 @@ final class WordSync: ObservableObject {
             await MainActor.run {
                 self.running = false
                 try? FileManager.default.removeItem(at: seg.url)
-                if let (song, count) = result, count > 0 { self.onSynced(song, count) }
+                if let (song, count) = result, count > 0 || song.offsetTries != seg.song.offsetTries { self.onSynced(song, count) }
                 if self.current != nil { self.state = .recording(self.current!.song.id) }
                 else if self.queue.isEmpty { self.state = .idle }
                 self.runNext()
@@ -113,6 +133,8 @@ final class WordSync: ObservableObject {
         struct Line: Encodable { let index: Int; let start: Double; let end: Double; let units: [String] }
         let offset: Double
         let lines: [Line]
+        var full = false
+        var pad = 1.5
     }
     private struct Result: Decodable {
         struct Line: Decodable { let index: Int; let score: Double; let times: [[Double]?] }
@@ -127,8 +149,14 @@ final class WordSync: ObservableObject {
             let ja = PinyinEngine.shared.isJapanese(song)
             return song.lines.map { PinyinEngine.shared.tokens(for: $0, style: .none, japanese: ja) }
         }
+        let full = needsWholeSong(song)
+        let measure = !full && !needsSync(song) && needsOffsetCheck(song)
         var lines: [Job.Line] = []
-        for (i, line) in song.lines.enumerated() where line.words == nil {
+        for (i, line) in song.lines.enumerated() where full {
+            let u = units[i].map { ($0.pinyin ?? $0.text).folding(options: .diacriticInsensitive, locale: nil) }
+            lines.append(.init(index: i, start: 0, end: 0, units: u))
+        }
+        for (i, line) in song.lines.enumerated() where !full && (line.words == nil || measure) {
             let end = i + 1 < song.lines.count ? song.lines[i + 1].start : line.start + 6
             guard line.start >= seg.start - 0.5, end <= seg.end + 0.5, end > line.start else { continue }
             // The aligner reads plain letters, so drop accents (tēze → teze).
@@ -144,7 +172,7 @@ final class WordSync: ObservableObject {
             try? FileManager.default.removeItem(at: jobURL)
             try? FileManager.default.removeItem(at: outURL)
         }
-        guard let data = try? JSONEncoder().encode(Job(offset: seg.start, lines: lines)),
+        guard let data = try? JSONEncoder().encode(Job(offset: seg.start, lines: lines, full: full, pad: measure ? 3.5 : 1.5)),
               (try? data.write(to: jobURL)) != nil,
               let script = Bundle.main.url(forResource: "align", withExtension: "py") else { return nil }
 
@@ -165,10 +193,14 @@ final class WordSync: ObservableObject {
             return nil
         }
 
+        if measure { return measureOffset(song, result, units: units) }
+
         var updated = song
         var count = 0
         for r in result.lines {
-            guard r.score >= minScore, r.index < updated.lines.count else { continue }
+            // Whole-song alignment places every line in order, so low-scoring lines are still
+            // in the right place; line by line, a low score means it found the wrong spot.
+            guard r.score >= (full ? 0 : minScore), r.index < updated.lines.count else { continue }
             let toks = units[r.index]
             guard toks.count == r.times.count else { continue }
             var words: [LyricWord] = []
@@ -187,8 +219,49 @@ final class WordSync: ObservableObject {
             updated.lines[r.index].start = first.start
             count += 1
         }
+        if full, count > 0 {
+            // Lines the aligner skipped (no letters it knows) go between their neighbours.
+            for i in updated.lines.indices where updated.lines[i].words == nil {
+                let prev = (0..<i).reversed().first { updated.lines[$0].words != nil }
+                let next = ((i + 1)..<updated.lines.count).first { updated.lines[$0].words != nil }
+                switch (prev, next) {
+                case let (p?, q?): updated.lines[i].start = (updated.lines[p].start + updated.lines[q].start) / 2
+                case let (p?, nil): updated.lines[i].start = updated.lines[p].start + 3
+                case let (nil, q?): updated.lines[i].start = max(0, updated.lines[q].start - 3)
+                default: break
+                }
+            }
+            updated.lines.sort { $0.start < $1.start }
+            updated.timing = .word
+        }
         log("aligned \(count)/\(lines.count) lines of \(song.title) in \(Int(Date().timeIntervalSince(started)))s, scores \(result.lines.map { String(format: "%.2f", $0.score) }.joined(separator: " "))")
         return (updated, count)
+    }
+
+    /// Compares where each confidently aligned line really starts with where the lyrics say it
+    /// does. When most lines agree on the same shift, that shift becomes the song's offset.
+    nonisolated private static func measureOffset(_ song: SavedSong, _ result: Result, units: [[Token]]) -> (SavedSong, Int)? {
+        var diffs: [Double] = []
+        for r in result.lines where r.score >= 0.55 && r.index < song.lines.count {
+            guard let heard = r.times.compactMap({ $0 }).first?.first,
+                  let written = song.lines[r.index].words?.first?.start else { continue }
+            diffs.append(heard - written)
+        }
+        var s = song
+        s.offsetTries = (s.offsetTries ?? 0) + 1
+        guard diffs.count >= 4 else {
+            log("offset check for \(song.title): only \(diffs.count) clear lines, trying again next play")
+            return (s, 0)
+        }
+        let sorted = diffs.sorted()
+        let median = sorted[sorted.count / 2]
+        let spread = diffs.map { abs($0 - median) }.sorted()[diffs.count / 2]
+        log("offset check for \(song.title): singing is \(String(format: "%+.2f", median))s from the lyrics (spread \(String(format: "%.2f", spread))s, \(diffs.count) lines)")
+        guard spread < 0.3 else { return (s, 0) }
+        s.offsetChecked = true
+        // Lyrics at time T are sung at T + median, so read them `median` seconds later.
+        if abs(median) >= 0.12 { s.offset = -((median * 20).rounded() / 20) }
+        return (s, 1)
     }
 
     /// Lines whose alignment confidence is below this keep their line timing.

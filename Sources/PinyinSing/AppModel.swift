@@ -81,6 +81,33 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             // Keep any edits made while it was aligning (pinyin fixes, likes), add the word times.
             var s = self.library.song(forKey: synced.id) ?? synced
+            if synced.offsetTries != s.offsetTries {
+                // Timing measured against the singing.
+                let before = s.offset
+                s.offsetTries = synced.offsetTries
+                s.offsetChecked = synced.offsetChecked
+                if synced.offsetChecked == true, s.offset == 0 { s.offset = synced.offset }
+                self.update(s)
+                if s.offset != before {
+                    self.notify("Timing fixed", detail: String(format: "%@ was %.2f s %@; it's matched to the singing now",
+                                                               s.title, abs(s.offset), s.offset > 0 ? "late" : "early"))
+                }
+                return
+            }
+            if s.timing == .none, synced.timing == .word, s.lines.count == synced.lines.count {
+                // Pasted lyrics timed from a whole play: every line gets its time.
+                let fixes = Dictionary(s.lines.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                s.lines = synced.lines.map { l in
+                    var l = l
+                    l.pinyinOverride = fixes[l.id]?.pinyinOverride ?? l.pinyinOverride
+                    l.translation = fixes[l.id]?.translation ?? l.translation
+                    return l
+                }
+                s.timing = .word
+                self.update(s)
+                self.notify("Lyrics timed", detail: "\(s.title) now follows the singing")
+                return
+            }
             for (i, line) in synced.lines.enumerated() where i < s.lines.count && line.words != nil && s.lines[i].words == nil {
                 s.lines[i].words = line.words
                 s.lines[i].start = line.start
@@ -139,14 +166,20 @@ final class AppModel: ObservableObject {
         if let id = wordSync.recordingSongID {
             let expected = lastPos + now.timeIntervalSince(lastTick)
             let lastLyric = lastPos + (song?.offset ?? 0)
-            if id != song?.id || !nowPlaying.isPlaying || abs(pos - expected) > 1.5 {
+            // Measuring the offset only needs about 40 s of singing.
+            let measuredEnough = song.map { !WordSync.needsSync($0) && WordSync.needsOffsetCheck($0) } == true
+                && lastPos - (wordSync.recordingStart ?? lastPos) > 40
+            if id != song?.id || !nowPlaying.isPlaying || abs(pos - expected) > 1.5 || measuredEnough {
                 wordSync.stopRecording(at: lastLyric, keep: true)
             } else {
                 return
             }
         }
         guard settings.syncWords, nowPlaying.isPlaying, let s = song, status == .found,
-              let track = nowPlaying.track, WordSync.needsSync(s), listener.state != .listening else { return }
+              let track = nowPlaying.track, WordSync.needsSync(s) || WordSync.needsOffsetCheck(s),
+              listener.state != .listening else { return }
+        // Untimed lyrics are timed from one whole play, so the recording has to start at the start.
+        if WordSync.needsWholeSong(s), pos > 4 { return }
         wordSync.startRecording(s, bundleID: track.bundleID, at: lyricPos)
     }
 
@@ -162,6 +195,8 @@ final class AppModel: ObservableObject {
         let (p, link) = Player.identify(track)
         platform = p
         platformLink = link
+        browserAccessDenied = Player.browserAccessDenied
+        if Platform.isBrowser(track.bundleID), p == "browser" || link == nil { identifyAgain(track) }
         if ProcessInfo.processInfo.environment["YY_FORCE_NOTFOUND"] != nil {   // developer check for the empty state
             song = nil
             status = .notFound
@@ -206,18 +241,91 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Save lyrics the user pasted in (LRC with times, or plain text).
-    func savePasted(_ text: String, title: String, artist: String) {
+    /// Save lyrics the user pasted in (LRC with times, or plain text). Plain text gets its timing
+    /// from a timed copy of the same words online; if there's none, from the singing the first
+    /// time the song plays from start to end (Sync words). Returns a message for the user.
+    func savePasted(_ text: String, title: String, artist: String) async -> String {
         let (lines, timing) = LyricsParser.pasted(text)
-        guard !lines.isEmpty else { return }
+        guard !lines.isEmpty else { return "There were no lyrics in that text." }
+        var s = SavedSong(id: "", title: title, artist: artist, duration: nil, source: "Pasted", timing: timing, lines: lines)
+        if timing == .none { s = await timed(s) }
+        attach(s, title: title, artist: artist)
+        return message(for: s)
+    }
+
+    /// Lyrics from a link (song page or lyrics site). Returns a message for the user.
+    func importLink(_ link: String, title: String, artist: String) async -> String {
+        do {
+            switch try await LinkImport.fetch(link) {
+            case .song(var s):
+                if s.timing == .none { s = await timed(s) }
+                attach(s, title: title.isEmpty ? s.title : title, artist: artist.isEmpty ? s.artist : artist)
+                return message(for: s)
+            case .text(let lines, _):
+                var s = SavedSong(id: "", title: title, artist: artist, duration: nil, source: "Link", timing: .none, lines: lines)
+                s = await timed(s)
+                attach(s, title: title, artist: artist)
+                return message(for: s)
+            }
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Untimed lyrics: borrows the timing of an online copy with the same words.
+    private func timed(_ s: SavedSong) async -> SavedSong {
+        let duration = nowPlaying.track?.duration ?? s.duration ?? 0
+        guard let copy = await LyricsService.timedCopy(of: s.lines, title: s.title, artist: s.artist, duration: duration),
+              let (lines, timing) = LyricsMatch.transferTiming(to: s.lines, from: copy.lines) else { return s }
+        var out = s
+        out.lines = lines
+        out.timing = timing
+        out.source = "\(s.source) · timed by \(copy.source)"
+        return out
+    }
+
+    private func message(for s: SavedSong) -> String {
+        switch s.timing {
+        case .word: return "Saved. It follows along word by word."
+        case .line: return "Saved. It follows along line by line."
+        case .none:
+            return settings.syncWords && WordSync.isInstalled
+                ? "Saved. No timed copy online, so play the song once from the start to the end: it gets timed to the singing and follows along from then on."
+                : "Saved, but there's no timed copy online. Turn on Sync words in Settings and play it once from the start to time it to the singing."
+        }
+    }
+
+    /// Saves lyrics for a song, keeping what's known about it (plays, platforms, likes, pinyin fixes).
+    /// When it's the song playing, it's shown right away.
+    private func attach(_ found: SavedSong, title: String, artist: String) {
         let key = SongKey.make(title: title, artist: artist)
-        let s = SavedSong(id: key, title: TitleCleaner.title(title), artist: TitleCleaner.artist(artist),
-                          duration: nowPlaying.track?.duration, source: "Pasted", timing: timing, lines: lines)
+        let playing = nowPlaying.track.flatMap { $0.key == key ? $0 : nil }
+        let existing = library.song(forKey: key) ?? playing.flatMap { library.song(matching: $0)?.song }
+        var s: SavedSong
+        if let existing {
+            s = existing.replacingLyrics(with: found)
+        } else {
+            s = found
+            s.sourceTitle = found.title.isEmpty ? nil : found.title
+            s.id = key
+            s.title = TitleCleaner.title(title)
+            s.artist = TitleCleaner.artist(artist)
+        }
+        if let d = playing?.duration, d > 0 { s.duration = d }
         library.save(s)
-        if nowPlaying.track?.key == key {
+        if playing != nil || song?.id == s.id {
             song = s
             status = .found
+            lastKey = nowPlaying.track?.key
+            keepArtwork()
         }
+    }
+
+    /// Lyrics the user picked from the "Wrong lyrics?" list.
+    func choose(_ c: LyricsService.Candidate, for current: SavedSong) async -> Bool {
+        guard let found = await LyricsService.download(c) else { return false }
+        update(current.replacingLyrics(with: found))
+        return true
     }
 
     /// Notes the platform it played on (added to its list, so a song played on 汽水音乐 and on
@@ -251,6 +359,63 @@ final class AppModel: ObservableObject {
             }
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    @Published private(set) var checking = false
+    @Published private(set) var checkMessage: String?
+
+    /// Re-checks every saved song (see `LibraryCheck`).
+    func checkLibrary() {
+        guard !checking else { return }
+        checking = true
+        Task {
+            var fixed = 0, upgraded = 0, total = 0
+            let all = library.songs
+            for s in all {
+                total += 1
+                checkMessage = "Checking \(total) of \(all.count)…"
+                let (v, new) = await LibraryCheck.check(s, library: library.songs)
+                guard let new, var latest = library.song(forKey: s.id) else { continue }
+                latest = latest.replacingLyrics(with: new)
+                latest.lines = new.lines   // keep the checked lines exactly (timing moved onto them)
+                update(latest)
+                if v == .wrong { fixed += 1 } else if v == .upgraded { upgraded += 1 }
+            }
+            checking = false
+            checkMessage = "Done: \(fixed) wrong lyrics replaced, \(upgraded) songs now word by word."
+        }
+    }
+
+    /// macOS didn't let us read the browser's tabs, so Spotify and YouTube can't be told apart.
+    @Published private(set) var browserAccessDenied = false
+
+    /// The browser tab's title often changes a moment after the song starts, so look again
+    /// (twice) and file the song under its platform once it's known.
+    private func identifyAgain(_ track: Track) {
+        Task { @MainActor in
+            for delay in [2.5, 6.0] {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard nowPlaying.track?.key == track.key else { return }
+                let (p, link) = Player.identify(track)
+                browserAccessDenied = Player.browserAccessDenied
+                guard p != "browser" else { continue }
+                let changed = p != platform || (link != nil && link != platformLink)
+                platform = p
+                platformLink = link ?? platformLink
+                if changed, var s = song {
+                    if !(s.apps ?? []).contains(p) { s.apps = (s.apps ?? []) + [p] }
+                    s.app = p
+                    if let link { s.links = (s.links ?? [:]).merging([p: link]) { _, new in new } }
+                    update(s)
+                }
+                if link != nil { return }
+            }
+        }
+    }
+
+    /// Asks again for browser access (macOS shows its prompt), or opens the Automation settings.
+    func fixBrowserAccess() {
+        Player.openAutomationSettings()
     }
 
     /// Plays a song on a chosen platform and remembers it there.

@@ -74,22 +74,26 @@ enum Player {
         }
         guard platform == "browser" else { return (platform, nil) }
         let tabs = browserTabs(track.bundleID)
-        let title = TitleCleaner.title(track.title).lowercased()
+        let title = LyricsMatch.normalize(TitleCleaner.title(track.title))
         func kind(_ url: String) -> String? {
             if url.contains("open.spotify.com") { return "spotify" }
             if url.contains("youtube.com") || url.contains("youtu.be") { return "youtube" }
             if url.contains("music.163.com") { return "netease" }
             return nil
         }
-        let matching = tabs.filter { !title.isEmpty && $0.title.lowercased().contains(title) }
+        // Spotify's tab reads "Song • Artist" while it plays; YouTube's "Song - YouTube".
+        let matching = tabs.filter { !title.isEmpty && LyricsMatch.normalize($0.title).contains(title) }
         if let hit = matching.first(where: { kind($0.url) != nil }), let k = kind(hit.url) {
             return (k, link(for: k, url: hit.url))
         }
         // No tab names the song: go by which site is open, but don't save a link, since we
         // can't tell which tab is the one playing.
-        for k in ["spotify", "youtube"] where tabs.contains(where: { kind($0.url) == k }) {
-            return (k, nil)
-        }
+        let sites: [String] = ["spotify", "youtube"].filter { k in tabs.contains { kind($0.url) == k } }
+        if sites.count == 1 { return (sites[0], nil) }
+        // Both open, or the tabs couldn't be read: Spotify's web player tells Now Playing the
+        // album; YouTube videos don't have one.
+        if !track.album.isEmpty, tabs.isEmpty || sites.contains("spotify") { return ("spotify", nil) }
+        if !tabs.isEmpty, sites.contains("youtube") { return ("youtube", nil) }
         return ("browser", nil)
     }
 
@@ -168,9 +172,27 @@ enum Player {
         NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
     }
 
+    /// Set when macOS refused to let us read the browser's tabs (Automation permission).
+    /// Rebuilt (ad-hoc signed) copies of the app lose that permission and must be allowed again.
+    static var browserAccessDenied = false
+
     @discardableResult
     private static func runScript(_ source: String) -> String? {
         var err: NSDictionary?
-        return NSAppleScript(source: source)?.executeAndReturnError(&err).stringValue
+        let out = NSAppleScript(source: source)?.executeAndReturnError(&err).stringValue
+        if let code = err?[NSAppleScript.errorNumber] as? Int {
+            // -1743: not allowed; -1744: would have to ask, and couldn't.
+            if code == -1743 || code == -1744 { browserAccessDenied = true }
+        } else if out != nil {
+            browserAccessDenied = false
+        }
+        return out
+    }
+
+    /// Opens System Settings at Privacy & Security → Automation.
+    static func openAutomationSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+            NSWorkspace.shared.open(u)
+        }
     }
 }
