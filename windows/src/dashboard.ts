@@ -14,6 +14,7 @@ import { ICONS, clock, control, lyricTime, onCurrentSong, onNowPlaying, playback
 import { albumPicker, confirm, menu, notice, prompt } from "./shared/popups.ts";
 import { THEMES, applyTheme, mix, onSettingsChange, settings } from "./shared/settings.ts";
 import { LyricsStage } from "./shared/stage.ts";
+import { everyFrame } from "./shared/visibility.ts";
 
 type Page = { kind: "home" } | { kind: "now" } | { kind: "songs"; app?: string } | { kind: "album"; id: string }
   | { kind: "song"; id: string } | { kind: "custom" } | { kind: "settings" };
@@ -30,10 +31,10 @@ const current = () => (playback.songID ? library.songs.find((s) => s.id === play
 let stages: LyricsStage[] = [];
 let seekDrawers: (() => void)[] = [];
 function frame() {
-  requestAnimationFrame(frame);
   seekDrawers.forEach((d) => d());
   stages.forEach((s) => s.frame());
-  document.querySelectorAll<HTMLElement>("[data-playicon]").forEach((b) => (b.innerHTML = playback.np?.playing ? ICONS.pause : ICONS.play));
+  const icon = playback.np?.playing ? ICONS.pause : ICONS.play;
+  document.querySelectorAll<HTMLElement>("[data-playicon]").forEach((b) => { if (b.dataset.icon !== icon) { b.innerHTML = icon; b.dataset.icon = icon; } });
 }
 
 // ---------- sidebar ----------
@@ -422,6 +423,6 @@ async function main() {
   });
   await listen<boolean>("island-shown", (e) => { islandShown = e.payload; draw(); });
   draw();
-  requestAnimationFrame(frame);
+  await everyFrame(frame);
 }
 main();

@@ -11,6 +11,7 @@ import { ICONS, announceSong, control, lyricTime, onNowPlaying, playback, seekBa
 import { albumPicker, notice } from "./shared/popups.ts";
 import { applyTheme, averageColor, onSettingsChange, settings } from "./shared/settings.ts";
 import { LyricsStage } from "./shared/stage.ts";
+import { everyFrame } from "./shared/visibility.ts";
 
 const $ = (id: string) => document.getElementById(id)!;
 const fetchText = (url: string, referer?: string) => invoke<string>("fetch_text", { url, referer: referer ?? null });
@@ -75,10 +76,11 @@ function render() {
 }
 
 let drawSeek: () => void = () => {};
+let playIcon = "";
 function frame() {
-  requestAnimationFrame(frame);
   drawSeek();
-  $("play").innerHTML = playback.np?.playing ? ICONS.pause : ICONS.play;
+  const icon = playback.np?.playing ? ICONS.pause : ICONS.play;
+  if (icon !== playIcon) { $("play").innerHTML = icon; playIcon = icon; }   // only touch the page when it changes
   stage.frame();
 }
 
@@ -149,6 +151,6 @@ async function main() {
   // The dashboard saved new lyrics (pasted, 汽水音乐 link, search again): look the song up again.
   await listen("refresh-track", async () => { await loadLibrary(); lastKey = ""; await trackChanged(); });
   render();
-  requestAnimationFrame(frame);
+  await everyFrame(frame);
 }
 main();

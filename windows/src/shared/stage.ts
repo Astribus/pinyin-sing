@@ -13,6 +13,7 @@ export class LyricsStage {
   private tokens: Token[][] = [];
   private builtKey = "";
   private lastFocus = -2;
+  private drawn = "";   // what the last frame showed, so a paused song isn't redrawn 60 times a second
   browse: number | null = null;
 
   /** `root` gets the lines; `onSeek` jumps the player to a lyric time. */
@@ -44,6 +45,7 @@ export class LyricsStage {
     this.lines.innerHTML = "";
     this.tokens = [];
     this.lastFocus = -2;
+    this.drawn = "";
     if (!song || song.timing === "none") return;
     const h = this.rowHeight();
     song.lines.forEach((line, i) => {
@@ -66,6 +68,9 @@ export class LyricsStage {
     const song = this.song;
     if (!song || song.timing === "none") return;
     const t = this.time(), lines = song.lines;
+    const state = `${t}|${this.browse}|${this.root.clientHeight}|${colors().highlight}|${settings.lineFill}`;
+    if (state === this.drawn) return;
+    this.drawn = state;
     const cur = currentIndex(lines, t);
     const scrollCur = currentIndex(lines, t + 0.35);   // scroll a little before the line starts
     const focus = this.browse ?? Math.max(scrollCur, 0);

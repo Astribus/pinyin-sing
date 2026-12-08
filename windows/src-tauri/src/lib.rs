@@ -107,11 +107,20 @@ fn load_art(app: tauri::AppHandle, id: String) -> Option<String> {
     fs::read_to_string(file_for(&dir, &id).with_extension("art")).ok()
 }
 
+/// Tells a window's page whether it is on screen, so it stops drawing while hidden or minimized
+/// (WebView2 keeps rendering a hidden page, which kept the graphics card busy from the tray).
+fn tell_visible(app: &tauri::AppHandle, label: &str, visible: bool) {
+    #[derive(Clone, serde::Serialize)]
+    struct Visible<'a> { label: &'a str, visible: bool }
+    let _ = app.emit("window-visible", Visible { label, visible });
+}
+
 /// Shows or hides the lyrics island.
 #[tauri::command]
 fn set_island(app: tauri::AppHandle, shown: bool) {
     if let Some(w) = app.get_webview_window("island") {
         let _ = if shown { w.show() } else { w.hide() };
+        tell_visible(&app, "island", shown);
         let _ = app.emit("island-shown", shown);
     }
 }
@@ -124,6 +133,7 @@ fn show_dashboard(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        tell_visible(app, "dashboard", true);
     }
 }
 
@@ -187,13 +197,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         // Closing the dashboard hides it; the app keeps running in the tray.
-        .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "dashboard" {
-                    api.prevent_close();
-                    let _ = w.hide();
-                }
+        // Minimizing or restoring shows up as a resize.
+        .on_window_event(|w, e| match e {
+            WindowEvent::CloseRequested { api, .. } if w.label() == "dashboard" => {
+                api.prevent_close();
+                let _ = w.hide();
+                tell_visible(w.app_handle(), "dashboard", false);
             }
+            WindowEvent::Resized(_) => {
+                let visible = w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
+                tell_visible(w.app_handle(), w.label(), visible);
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![fetch_text, resolve_link, media_control, load_songs, save_song,
             delete_song, load_albums, save_albums, save_art, load_art, set_island, open_dashboard])

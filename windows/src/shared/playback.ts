@@ -47,9 +47,13 @@ export function seekBar(host: HTMLElement) {
   bar.addEventListener("pointerdown", (e) => { e.stopPropagation(); bar.setPointerCapture(e.pointerId); drag = frac(e); });
   bar.addEventListener("pointermove", (e) => { if (drag !== null) drag = frac(e); });
   bar.addEventListener("pointerup", (e) => { const f = frac(e); drag = null; if (playback.np?.duration) seek(f * playback.np.duration); });
+  let drawn = "";
   return () => {
     const len = playback.np?.duration ?? 0, now = songTime();
     const f = drag ?? (len > 0 ? now / len : 0);
+    const state = `${f}|${len}|${drag !== null}`;
+    if (state === drawn) return;   // nothing moved (paused): leave the page alone
+    drawn = state;
     host.querySelector(".t-now")!.textContent = clock(drag !== null ? drag * len : now);
     host.querySelector(".t-len")!.textContent = clock(len);
     (host.querySelector(".fill") as HTMLElement).style.width = `${f * 100}%`;
